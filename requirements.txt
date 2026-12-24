@@ -1,0 +1,25 @@
+# Dashboard
+streamlit>=1.37.0
+streamlit-folium>=0.20.0
+
+# Geospatial analysis and visualization
+folium>=0.17.0
+geopandas>=0.14.0
+shapely>=2.0.0
+pyproj>=3.6.0
+
+# Graph and network analysis
+networkx>=3.2.0
+
+# Data processing
+numpy>=1.26.0
+pandas>=2.1.0
+scipy>=1.11.0
+
+# Visualization
+plotly>=5.20.0
+matplotlib>=3.8.0
+
+# Deep Reinforcement Learning
+torch>=2.2.0
+gymnasium>=0.29.0

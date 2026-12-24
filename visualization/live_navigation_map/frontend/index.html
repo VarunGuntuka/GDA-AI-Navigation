@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+    <meta charset="UTF-8">
+
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <style>
+        html,
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: Arial, sans-serif;
+        }
+
+        #map {
+            width: 100%;
+            height: 600px;
+            border-radius: 12px;
+            background: #111827;
+        }
+
+        .vehicle-icon {
+            background: transparent;
+            border: none;
+        }
+
+        .vehicle-arrow {
+            width: 34px;
+            height: 34px;
+            background: #2563eb;
+            border: 3px solid white;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 0 15px #60a5fa;
+        }
+
+        .vehicle-arrow svg {
+            width: 22px;
+            height: 22px;
+        }
+
+        .map-legend {
+            background: rgba(17, 24, 39, 0.94);
+            color: white;
+            padding: 12px;
+            border-radius: 8px;
+            line-height: 24px;
+            font-size: 12px;
+        }
+
+        .legend-line {
+            display: inline-block;
+            width: 22px;
+            height: 5px;
+            margin-right: 8px;
+            border-radius: 3px;
+        }
+
+        .status-panel {
+            background: #111827;
+            color: white;
+            padding: 10px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+        }
+    </style>
+
+</head>
+
+<body>
+
+    <div id="map"></div>
+
+    <script>
+
+        // --------------------------------------------------
+        // 1. STREAMLIT COMMUNICATION
+        // --------------------------------------------------
+
+        function sendMessage(type, data = {}) {
+
+            window.parent.postMessage({
+                isStreamlitMessage: true,
+                type: type,
+                ...data
+            }, "*");
+        }
+
+        function setFrameHeight(height) {
+
+            sendMessage(
+                "streamlit:setFrameHeight",
+                { height: height }
+            );
+        }
+
+
+        // --------------------------------------------------
+        // 2. INITIALIZE PERSISTENT MAP
+        // --------------------------------------------------
+
+        const map = L.map("map", {
+            zoomControl: true,
+            preferCanvas: true
+        }).setView([12.9784, 77.6408], 15);
+
+
+        const street = L.tileLayer(
+            "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            {
+                attribution: "&copy; OpenStreetMap contributors",
+                maxZoom: 19
+            }
+        ).addTo(map);
+
+
+        const satellite = L.tileLayer(
+            "https://server.arcgisonline.com/ArcGIS/rest/" +
+            "services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            {
+                attribution: "Tiles &copy; Esri",
+                maxZoom: 19
+            }
+        );
+
+
+        L.control.layers({
+            "Street Map": street,
+            "Satellite": satellite
+        }).addTo(map);
+
+        L.control.scale().addTo(map);
+
+
+        // --------------------------------------------------
+        // 3. PERSISTENT ROUTE LAYERS
+        // --------------------------------------------------
+
+        // Dedicated traffic pane.
+        // Keeps traffic below navigation routes and closures.
+
+        map.createPane("trafficPane");
+
+        map.getPane("trafficPane").style.zIndex = 350;
+
+        map.getPane("trafficPane").style.pointerEvents = "none";
+
+        const trafficRenderer = L.canvas({
+            pane: "trafficPane"
+        });
+
+        const trafficLayer = L.layerGroup().addTo(map);
+
+        let previousTrafficSignature = null;
+
+
+        // Original route.
+
+        const originalLayer = L.polyline([], {
+            color: "#9CA3AF",
+            weight: 5,
+            opacity: 0.8,
+            dashArray: "8 8"
+        }).addTo(map);
+
+
+        // Travelled route.
+
+        const travelledLayer = L.polyline([], {
+            color: "#00C853",
+            weight: 6,
+            opacity: 1
+        }).addTo(map);
+
+
+        // Remaining route.
+
+        const remainingLayer = L.polyline([], {
+            color: "#38BDF8",
+            weight: 6,
+            opacity: 1
+        }).addTo(map);
+
+
+        // Road closures.
+
+        const closureLayer = L.layerGroup().addTo(map);
+
+
+        let startMarker = null;
+        let destinationMarker = null;
+        let vehicleMarker = null;
+
+        let animationFrame = null;
+        let lastJourney = null;
+        let lastClosures = null;
+        let heading = 0;
+
+
+        // --------------------------------------------------
+        // 4. VEHICLE ICON
+        // --------------------------------------------------
+
+        const vehicleIcon = L.divIcon({
+
+            className: "vehicle-icon",
+
+            html: `
+        <div class="vehicle-arrow">
+            <svg viewBox="0 0 24 24">
+                <path
+                    d="M12 2 L22 22 L12 17 L2 22 Z"
+                    fill="white"
+                />
+            </svg>
+        </div>
+    `,
+
+            iconSize: [40, 40],
+            iconAnchor: [20, 20]
+
+        });
+
+
+        // --------------------------------------------------
+        // 5. DIRECTION CALCULATION
+        // --------------------------------------------------
+
+        function calculateHeading(from, to) {
+
+            const lat1 = from.lat * Math.PI / 180;
+            const lat2 = to.lat * Math.PI / 180;
+
+            const deltaLon =
+                (to.lng - from.lng) * Math.PI / 180;
+
+            const y = Math.sin(deltaLon) * Math.cos(lat2);
+
+            const x =
+                Math.cos(lat1) * Math.sin(lat2) -
+                Math.sin(lat1) * Math.cos(lat2) *
+                Math.cos(deltaLon);
+
+            return (
+                Math.atan2(y, x) * 180 / Math.PI + 360
+            ) % 360;
+        }
+
+
+        function rotateVehicle(angle) {
+
+            const element = vehicleMarker?.getElement();
+
+            if (!element) return;
+
+            const arrow = element.querySelector(".vehicle-arrow");
+
+            if (arrow) {
+                arrow.style.transform = `rotate(${angle}deg)`;
+            }
+        }
+
+
+        // --------------------------------------------------
+        // 6. SMOOTH VEHICLE ANIMATION
+        // --------------------------------------------------
+
+        function moveVehicle(data, reset = false) {
+
+            if (!data.vehicle) return;
+
+            const target = L.latLng(data.vehicle);
+
+            if (!vehicleMarker) {
+
+                vehicleMarker = L.marker(target, {
+                    icon: vehicleIcon,
+                    zIndexOffset: 1000
+                }).addTo(map);
+
+                vehicleMarker.bindTooltip(
+                    "AI Navigation Vehicle"
+                );
+            }
+
+            if (animationFrame !== null) {
+
+                cancelAnimationFrame(animationFrame);
+
+                animationFrame = null;
+            }
+
+            const from = vehicleMarker.getLatLng();
+
+            const duration = data.animation_ms || 450;
+
+            const moving = from.distanceTo(target) > 0.05;
+
+            if (moving) {
+
+                heading = calculateHeading(from, target);
+            }
+
+            if (
+                reset ||
+                !moving ||
+                data.status !== "Navigating"
+            ) {
+
+                vehicleMarker.setLatLng(target);
+
+                rotateVehicle(heading);
+
+                if (data.follow) {
+
+                    map.panTo(target, {
+                        animate: false
+                    });
+                }
+
+                return;
+            }
+
+            const started = performance.now();
+
+            function animate(now) {
+
+                const progress = Math.min(
+                    (now - started) / duration,
+                    1
+                );
+
+                const lat =
+                    from.lat + (target.lat - from.lat) * progress;
+
+                const lng =
+                    from.lng + (target.lng - from.lng) * progress;
+
+                vehicleMarker.setLatLng([lat, lng]);
+
+                rotateVehicle(heading);
+
+                if (data.follow) {
+
+                    map.panTo([lat, lng], {
+                        animate: false
+                    });
+                }
+
+                if (progress < 1) {
+
+                    animationFrame =
+                        requestAnimationFrame(animate);
+
+                } else {
+
+                    animationFrame = null;
+                }
+            }
+
+            animationFrame = requestAnimationFrame(animate);
+        }
+
+
+        // --------------------------------------------------
+        // 7. MAP LEGEND
+        // --------------------------------------------------
+
+        const legend = L.control({
+            position: "bottomleft"
+        });
+
+        legend.onAdd = function () {
+
+            const div = L.DomUtil.create("div", "map-legend");
+
+            div.innerHTML = `
+        <b>NAVIGATION LEGEND</b><br>
+
+        <span class="legend-line"
+              style="background:#9CA3AF"></span>
+        Original Route<br>
+
+        <span class="legend-line"
+              style="background:#00C853"></span>
+        Travelled Route<br>
+
+        <span class="legend-line"
+              style="background:#38BDF8"></span>
+        Remaining Route<br>
+
+        <span class="legend-line"
+              style="background:#EF4444"></span>
+        Blocked Road<br>
+
+        🔵 AI Vehicle
+    `;
+
+            return div;
+        };
+
+        legend.addTo(map);
+
+
+        // --------------------------------------------------
+        // 8. STATUS PANEL
+        // --------------------------------------------------
+
+        const statusControl = L.control({
+            position: "topright"
+        });
+
+        let statusElement;
+
+        statusControl.onAdd = function () {
+
+            statusElement = L.DomUtil.create(
+                "div",
+                "status-panel"
+            );
+
+            return statusElement;
+        };
+
+        statusControl.addTo(map);
+
+
+        // --------------------------------------------------
+        // 9. LIVE TRAFFIC VISUALIZATION
+        // --------------------------------------------------
+
+        function updateTrafficLayer(data) {
+
+            // Clear traffic when visualization is disabled.
+
+            if (!data.show_traffic) {
+
+                if (previousTrafficSignature !== null) {
+
+                    trafficLayer.clearLayers();
+                }
+
+                previousTrafficSignature = null;
+
+                return;
+            }
+
+            const segments = data.traffic_segments || [];
+
+            const signature = JSON.stringify(segments);
+
+            // Avoid unnecessary traffic redraws.
+
+            if (signature === previousTrafficSignature) {
+
+                return;
+            }
+
+            trafficLayer.clearLayers();
+
+            for (const segment of segments) {
+
+                if (
+                    !Array.isArray(segment.coordinates) ||
+                    segment.coordinates.length !== 2
+                ) {
+
+                    continue;
+                }
+
+                L.polyline(
+                    segment.coordinates,
+                    {
+                        pane: "trafficPane",
+
+                        renderer: trafficRenderer,
+
+                        color: segment.color || "#22C55E",
+
+                        weight: 4,
+
+                        opacity: 0.75,
+
+                        interactive: false
+                    }
+                ).addTo(trafficLayer);
+            }
+
+            previousTrafficSignature = signature;
+        }
+
+
+        // --------------------------------------------------
+        // 10. UPDATE EXISTING MAP LAYERS
+        // --------------------------------------------------
+
+        function updateMap(data) {
+
+            // Update simulated traffic conditions.
+
+            updateTrafficLayer(data);
+
+
+            // Update map height.
+
+            const height = data.height || 600;
+
+            if (
+                document.getElementById("map").style.height
+                !== height + "px"
+            ) {
+
+                document.getElementById("map").style.height =
+                    height + "px";
+
+                map.invalidateSize();
+
+                setFrameHeight(height);
+            }
+
+
+            // Detect new journey.
+
+            const newJourney =
+                lastJourney !== data.journey_id;
+
+
+            // Update navigation routes.
+
+            originalLayer.setLatLngs(
+                data.original || []
+            );
+
+            travelledLayer.setLatLngs(
+                data.travelled || []
+            );
+
+            remainingLayer.setLatLngs(
+                data.remaining || []
+            );
+
+
+            // --------------------------------------------------
+            // UPDATE ROAD CLOSURES
+            // --------------------------------------------------
+
+            const closureSignature =
+                JSON.stringify(data.closures || []);
+
+            if (closureSignature !== lastClosures) {
+
+                closureLayer.clearLayers();
+
+                for (const edge of data.closures || []) {
+
+                    L.polyline(edge, {
+
+                        color: "#EF4444",
+
+                        weight: 9,
+
+                        opacity: 1
+
+                    }).bindTooltip(
+                        "Blocked Road"
+                    ).addTo(closureLayer);
+
+                    if (edge.length === 2) {
+
+                        const middle = [
+
+                            (edge[0][0] + edge[1][0]) / 2,
+
+                            (edge[0][1] + edge[1][1]) / 2
+                        ];
+
+                        L.marker(middle, {
+
+                            icon: L.divIcon({
+
+                                className: "",
+
+                                html: "🚧",
+
+                                iconSize: [24, 24],
+
+                                iconAnchor: [12, 12]
+
+                            })
+
+                        }).addTo(closureLayer);
+                    }
+                }
+
+                lastClosures = closureSignature;
+            }
+
+
+            // --------------------------------------------------
+            // UPDATE START AND DESTINATION MARKERS
+            // --------------------------------------------------
+
+            if (newJourney) {
+
+                if (startMarker) {
+
+                    map.removeLayer(startMarker);
+                }
+
+                if (destinationMarker) {
+
+                    map.removeLayer(destinationMarker);
+                }
+
+                if (data.start) {
+
+                    startMarker = L.circleMarker(
+                        data.start,
+                        {
+                            radius: 8,
+
+                            color: "white",
+
+                            fillColor: "#22C55E",
+
+                            fillOpacity: 1
+                        }
+                    ).bindTooltip("START").addTo(map);
+                }
+
+                if (data.destination) {
+
+                    destinationMarker = L.circleMarker(
+                        data.destination,
+                        {
+                            radius: 8,
+
+                            color: "white",
+
+                            fillColor: "#EF4444",
+
+                            fillOpacity: 1
+                        }
+                    ).bindTooltip("DESTINATION").addTo(map);
+                }
+
+                if (data.original?.length > 1) {
+
+                    map.fitBounds(
+
+                        L.latLngBounds(data.original),
+
+                        {
+                            padding: [40, 40]
+                        }
+                    );
+                }
+
+                lastJourney = data.journey_id;
+            }
+
+
+            // --------------------------------------------------
+            // UPDATE NAVIGATION STATUS
+            // --------------------------------------------------
+
+            statusElement.textContent =
+                `${data.status} | ${data.algorithm}`;
+
+
+            // --------------------------------------------------
+            // UPDATE VEHICLE POSITION
+            // --------------------------------------------------
+
+            moveVehicle(data, newJourney);
+        }
+
+
+        // --------------------------------------------------
+        // 11. RECEIVE STREAMLIT STATE
+        // --------------------------------------------------
+
+        window.addEventListener("message", function (event) {
+
+            if (event.source !== window.parent) return;
+
+            if (event.data?.type !== "streamlit:render") {
+
+                return;
+            }
+
+            const data = event.data.args?.data;
+
+            if (data) {
+
+                updateMap(data);
+            }
+        });
+
+
+        // --------------------------------------------------
+        // 12. INITIALIZE STREAMLIT COMPONENT
+        // --------------------------------------------------
+
+        sendMessage("streamlit:componentReady", {
+
+            apiVersion: 1
+        });
+
+        setFrameHeight(600);
+
+    </script>
+
+</body>
+
+</html>

@@ -1,0 +1,54 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+.conda/
+
+# IDE configurations
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+credentials.json
+
+# Raw datasets
+*.osm.pbf
+*.pbf
+
+# Temporary files
+*.tmp
+*.log
+*.bak
+
+# Model checkpoints
+*.pth
+*.pt
+!ai/models/loop_aware_double_dqn.pth
+
+# Agent memory
+output/agent_memory.db
+output/agent_memory.db-*
+
+# Cache
+cache/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Build outputs
+build/
+dist/
+*.egg-info/
